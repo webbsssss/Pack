@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Behavioral Biometrics Demo</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; }
+        textarea { width: 100%; height: 120px; font-size: 16px; padding: 10px; }
+        .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 20px; }
+        .metric { background: #f5f5f5; padding: 15px; border-radius: 8px; }
+        .metric h4 { margin: 0 0 5px; font-size: 12px; text-transform: uppercase; color: #666; }
+        .metric p { margin: 0; font-size: 20px; font-weight: 600; }
+        .risk-low { color: green; }
+        .risk-medium { color: orange; }
+        .risk-high { color: red; }
+        .risk-critical { color: darkred; }
+        button { padding: 12px 24px; font-size: 16px; cursor: pointer; margin-top: 10px; margin-right: 10px; }
+        #output { background: #111; color: #0f0; padding: 15px; border-radius: 8px; font-family: monospace; font-size: 13px; white-space: pre-wrap; margin-top: 20px; height: 200px; overflow-y: auto; }
+        #challengePanel { display: none; border: 2px solid #ff9800; background: #fff8e1; padding: 20px; border-radius: 8px; margin-top: 20px; }
+        #challengePanel h3 { margin: 0 0 10px; color: #e65100; }
+        #challengePanel p { margin: 5px 0; }
+        #challengePanel .challenge-btn { background: #4caf50; color: white; border: none; padding: 15px 30px; font-size: 18px; border-radius: 4px; }
+        #challengePanel .challenge-btn.waiting { background: #f44336; }
+        #challengePanel .nback-seq { font-size: 24px; font-family: monospace; letter-spacing: 8px; background: #333; color: #fff; padding: 10px; border-radius: 4px; display: inline-block; }
+        #challengePanel .nback-btn { background: #2196f3; color: white; border: none; padding: 10px 20px; margin: 5px; font-size: 16px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <h1>Behavioral Biometrics — Keystroke + Mouse Demo</h1>
+    <p>Type the passphrase below. We capture keystroke timing and mouse dynamics in real-time.</p>
+
+    <textarea id="input" placeholder="Type here... (e.g., 'The quick brown fox jumps over the lazy dog')" spellcheck="false"></textarea>
+
+    <div>
+        <button id="enrollBtn">Enroll Profile</button>
+        <button id="verifyBtn">Verify Identity</button>
+        <button id="clearBtn">Clear</button>
+    </div>
+
+    <div class="metrics">
+        <div class="metric">
+            <h4>Key Events</h4>
+            <p id="eventCount">0</p>
+        </div>
+        <div class="metric">
+            <h4>Mouse Events</h4>
+            <p id="mouseCount">0</p>
+        </div>
+        <div class="metric">
+            <h4>WPM</h4>
+            <p id="wpm">0</p>
+        </div>
+        <div class="metric">
+            <h4>Risk Score</h4>
+            <p id="riskScore">—</p>
+        </div>
+    </div>
+
+    <div id="output"></div>
+
+    <div id="challengePanel">
+        <h3>Step-Up Challenge</h3>
+        <p id="challengeDesc">Complete this challenge to proceed.</p>
+        <div id="challengeContent"></div>
+        <p id="challengeResult"></p>
+    </div>
+
+    <script>
+        const input = document.getElementById("input");
+        const eventCount = document.getElementById("eventCount");
+        const mouseCount = document.getElementById("mouseCount");
+        const wpmEl = document.getElementById("wpm");
+        const riskEl = document.getElementById("riskScore");
+        const output = document.getElementById("output");
+        const API_BASE = "http://localhost:8081/v1";
+
+        let events = [];
+        let sessionId = null;
+        let keyDownMap = new Map();
+        let mouseEvents = [];
+        let lastMouse = null;
+        let mouseThrottle = 0;
+        let currentChallengeId = null;
+
+        function log(msg) {
+            output.textContent += msg + "\n";
+            output.scrollTop = output.scrollHeight;
+        }
+
+        function makeEvent(key, code, keydown, keyup) {
+            return { key: key, code: code, keydown_ms: keydown, keyup_ms: keyup };
+        }
+
+        input.addEventListener("keydown", (e) => {
+            if (e.repeat) return;
+            keyDownMap.set(e.code, performance.now());
+        });
+
+        input.addEventListener("keyup", (e) => {
+            const ts = keyDownMap.get(e.code);
+            if (ts === undefined) return;
+            keyDownMap.delete(e.code);
+            const dwell = performance.now() - ts;
+            events.push(makeEvent(e.key, e.code, ts, ts + dwell));
+            eventCount.textContent = events.length;
+            if (events.length > 1) {
+                const totalTimeMin = (events[events.length - 1].keydown_ms - events[0].keydown_ms) / 60000;
+                const wpm = totalTimeMin > 0 ? Math.round((events.length / 5) / totalTimeMin) : 0;
+                wpmEl.textContent = wpm;
+            }
+        });
+
+        function getPayload(user) {
+            sessionId = sessionId || crypto.randomUUID();
+            return {
+                session_id: sessionId,
+                user_pseudonym: user,
+                tenant_id: "default",
+                events: events.map(e => ({
+                    key: e.key,
+                    code: e.code,
+                    keydown_ms: e.keydown_ms,
+                    keyup_ms: e.keyup_ms
+                })),
+                mouse_events: mouseEvents.map(m => ({
+                    x: m.x, y: m.y,
+                    timestamp: m.timestamp,
+                    v_mag: m.v_mag,
+                    a_mag: m.a_mag,
+                    curvature: m.curvature,
+                    straightness_index: m.straightness_index,
+                    angular_velocity: m.angular_velocity,
+                    jerk_mag: m.jerk_mag
+                }))
+            };
+        }
+
+        document.getElementById("enrollBtn").addEventListener("click", async () => {
+            if (events.length < 10) { log("Type at least 10 characters first"); return; }
+            const payload = { user_pseudonym: "demo_user", tenant_id: "default", calibration_events: getPayload("demo_user").events };
+            log(`Enrolling ${payload.calibration_events.length} events...`);
+            try {
+                const res = await fetch(`${API_BASE}/enroll`, {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                log(`Enroll: ${data.status} (quality: ${(data.enrollment_quality_score * 100).toFixed(1)}%)`);
+            } catch (e) { log(`Enroll error: ${e.message}`); }
+        });
+
+        document.addEventListener("mousemove", (e) => {
+            const now = performance.now();
+            if (now - mouseThrottle < 20) return;
+            mouseThrottle = now;
+
+            const curr = { x: e.clientX, y: e.clientY, t: now };
+            if (lastMouse) {
+                const dt = (curr.t - lastMouse.t) / 1000.0; // seconds
+                if (dt > 0) {
+                    const dx = curr.x - lastMouse.x;
+                    const dy = curr.y - lastMouse.y;
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+                    const v = dist / dt; // px/s
+                    // angle
+                    const angle = Math.atan2(dy, dx);
+                    const dAngle = angle - (lastMouse.angle || 0);
+                    // curvature approx
+                    const curvature = Math.abs(dAngle) / (dist + 1);
+                    // acceleration
+                    const dv = v - (lastMouse.v || 0);
+                    const a = dv / dt;
+
+                    mouseEvents.push({
+                        x: curr.x, y: curr.y,
+                        timestamp: curr.t,
+                        v_mag: v,
+                        a_mag: Math.abs(a),
+                        curvature: curvature,
+                        straightness_index: Math.abs(Math.cos(dAngle)),
+                        angular_velocity: Math.abs(dAngle) / dt,
+                        jerk_mag: Math.abs(a - (lastMouse.a || 0)) / dt
+                    });
+                    mouseCount.textContent = mouseEvents.length;
+                    curr.angle = angle;
+                    curr.v = v;
+                    curr.a = a;
+                }
+            }
+            lastMouse = curr;
+        });
+
+        document.getElementById("clearBtn").addEventListener("click", () => {
+            input.value = "";
+            events = [];
+            mouseEvents = [];
+            lastMouse = null;
+            keyDownMap.clear();
+            sessionId = null;
+            eventCount.textContent = "0";
+            mouseCount.textContent = "0";
+            wpmEl.textContent = "0";
+            riskEl.textContent = "—";
+            riskEl.className = "";
+            hideChallenge();
+        });
+
+        // --- Challenge UI ---
+        const challengePanel = document.getElementById("challengePanel");
+        const challengeDesc = document.getElementById("challengeDesc");
+        const challengeContent = document.getElementById("challengeContent");
+        const challengeResult = document.getElementById("challengeResult");
+
+        function hideChallenge() {
+            challengePanel.style.display = "none";
+            challengeContent.innerHTML = "";
+            challengeResult.textContent = "";
+        }
+
+        function showChallenge(type, data) {
+            challengePanel.style.display = "block";
+            challengeResult.textContent = "";
+            if (type === "reaction_time") {
+                challengeDesc.textContent = data.instruction + " Bots react in <100ms. Humans take 200-400ms.";
+                const btn = document.createElement("button");
+                btn.className = "challenge-btn waiting";
+                btn.textContent = "WAIT FOR GREEN...";
+                btn.disabled = true;
+                challengeContent.innerHTML = "";
+                challengeContent.appendChild(btn);
+                const delay = data.target_delay_ms || 2000;
+                setTimeout(() => {
+                    btn.className = "challenge-btn";
+                    btn.textContent = "CLICK NOW!";
+                    btn.disabled = false;
+                    const start = performance.now();
+                    btn.onclick = async () => {
+                        const reaction = Math.round(performance.now() - start);
+                        btn.disabled = true;
+                        await validateChallenge(reaction);
+                    };
+                }, delay);
+            } else if (type === "n_back") {
+                challengeDesc.textContent = data.instruction;
+                const seqDiv = document.createElement("div");
+                seqDiv.className = "nback-seq";
+                seqDiv.textContent = data.sequence.join(" ");
+                challengeContent.innerHTML = "";
+                challengeContent.appendChild(seqDiv);
+                challengeContent.appendChild(document.createElement("br"));
+                ["yes", "no"].forEach(ans => {
+                    const btn = document.createElement("button");
+                    btn.className = "nback-btn";
+                    btn.textContent = ans.toUpperCase();
+                    btn.onclick = async () => { await validateChallenge(ans); };
+                    challengeContent.appendChild(btn);
+                });
+            } else {
+                challengeDesc.textContent = "Challenge: " + type;
+                challengeContent.innerHTML = "<p>Unsupported challenge type.</p>";
+            }
+        }
+
+        async function validateChallenge(response) {
+            challengeResult.textContent = "Validating...";
+            try {
+                const res = await fetch(`${API_BASE}/challenge/validate`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ challenge_id: currentChallengeId || "demo", response: String(response) })
+                });
+                const data = await res.json();
+                if (data.is_valid) {
+                    challengeResult.textContent = `Challenge PASSED (confidence: ${(data.confidence * 100).toFixed(0)}%)`;
+                    challengeResult.style.color = "green";
+                } else {
+                    challengeResult.textContent = `Challenge FAILED. Next action: ${data.next_action}`;
+                    challengeResult.style.color = "red";
+                }
+            } catch (e) {
+                challengeResult.textContent = `Challenge error: ${e.message}`;
+            }
+        }
+
+        // Hook into verify button to show challenge on STEP_UP
+        document.getElementById("verifyBtn").addEventListener("click", async () => {
+            if (events.length < 5) { log("Type at least 5 characters first"); return; }
+            sessionId = crypto.randomUUID();
+            const payload = getPayload("demo_user");
+            log(`Verifying ${payload.events.length} events...`);
+            try {
+                const res = await fetch(`${API_BASE}/verify`, {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                riskEl.textContent = `${(data.risk_score * 100).toFixed(1)}%`;
+                riskEl.className = data.risk_level === "LOW" ? "risk-low" :
+                                    data.risk_level === "MEDIUM" ? "risk-medium" :
+                                    data.risk_level === "HIGH" ? "risk-high" : "risk-critical";
+                log(`Verify: ${data.decision} (risk: ${(data.risk_score * 100).toFixed(1)}%, level: ${data.risk_level})`);
+                if (data.zk_verified) log(`ZK proof: verified`);
+                if (data.challenge_recommended) {
+                    log(`Challenge recommended: ${data.challenge_type}`);
+                    // Auto-issue challenge
+                    try {
+                        const chRes = await fetch(`${API_BASE}/challenge/issue`, {
+                            method: "POST", headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ user_pseudonym: "demo_user", session_id: sessionId, challenge_type: data.challenge_type })
+                        });
+                        const chData = await chRes.json();
+                        currentChallengeId = chData.challenge_id;
+                        showChallenge(chData.challenge_type, chData.data);
+                    } catch (e) { log(`Challenge issue error: ${e.message}`); }
+                }
+            } catch (e) { log(`Verify error: ${e.message}`); }
+        });
+    </script>
+</body>
+</html>
